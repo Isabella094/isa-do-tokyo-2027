@@ -182,6 +182,9 @@ html,body{background:#E9E1D9}
 .fixed-item[open] > summary.fixed-title::after{content:'−'}
 .fixed-item > summary.fixed-title:focus-visible{outline:2px solid var(--burgundy);outline-offset:3px;border-radius:5px}
 .fixed-body{padding-top:7px}
+.trip-sync{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;color:#70233A;font-size:10px;line-height:1.45}
+.trip-sync button{border:1px solid rgba(112,35,58,.3);background:rgba(255,255,255,.45);border-radius:8px;padding:3px 7px;color:inherit;font-size:10px;font-weight:700;white-space:nowrap}
+.trip-sync[data-state="offline"]{font-weight:700}
 </style>
 </head>
 <body>
@@ -200,7 +203,7 @@ html,body{background:#E9E1D9}
   </div>
 </section>
 <main class="app" id="appRoot" hidden>
-<header class="header"><a class="home-title" href="#home">✧ Isa &amp; Do TOKYO Trip ✧</a><div class="brand-line"></div></header>
+<header class="header"><a class="home-title" href="#home">✧ Isa &amp; Do TOKYO Trip ✧</a><div class="brand-line"></div><div class="trip-sync" id="tripSync"><span id="tripSyncText" role="status" aria-live="polite">正在確認同步狀態…</span><button type="button" id="tripBackup">備份</button></div></header>
 
 <section id="homeView" class="view active">
   <div class="content">
@@ -374,7 +377,7 @@ const SUPABASE_URL='https://jqwtpzhcwtjuockjvvid.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY='sb_publishable_nLn_-CVACr9tHN1UF_CCeA__QehvKAr';
 const TRIP_EMAIL='isa-do-tokyo-2027@example.com';
 const TRIP_ID='tokyo-2027';
-const sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{
+const sb=window.supabase?.createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{
   auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}
 });
 
@@ -416,6 +419,89 @@ let cloudReady=false;
 let realtimeChannel=null;
 let saveTimer=null;
 let toastTimer=null;
+const OFFLINE_KEY=KEY+'-offline-v1';
+const OFFLINE_AUTH_KEY=KEY+'-offline-authorized-v1';
+let tripUser=null, lastSyncAt=null, reconnectBusy=false, reconnectTimer=null;
+let shellReady=false, storageFailed=false;
+function readOfflineRecord(){
+  try{
+    const value=JSON.parse(localStorage.getItem(OFFLINE_KEY)||'null');
+    return value?.trip===TRIP_ID&&typeof value.uid==='string'&&value.base&&value.state?value:null;
+  }catch(_){return null}
+}
+function canOpenOffline(){
+  try{
+    const record=readOfflineRecord();
+    return record&&localStorage.getItem(OFFLINE_AUTH_KEY)===record.uid?record:null;
+  }catch(_){return null}
+}
+function updateSyncStatus(){
+  const el=document.getElementById('tripSyncText');
+  if(!el)return;
+  const pending=hasLocalChanges();
+  const stamp=lastSyncAt?' · '+new Date(lastSyncAt).toLocaleString('zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}):'';
+  el.parentElement.dataset.state=cloudReady?'online':'offline';
+  el.textContent=storageFailed?'⚠️ 本機儲存失敗，請立即備份':
+    !cloudReady?(pending?'離線 · 有未同步變更':'離線 · 本機資料')+stamp:
+    (pending?'待同步…':'已同步'+stamp)+(shellReady?' · 可離線開啟':' · 離線準備中');
+}
+function networkFailure(error){
+  return !navigator.onLine||!sb||error?.name==='AuthRetryableFetchError'||
+    error?.name==='AbortError'||error instanceof TypeError||
+    [0,408,502,503,504].includes(error?.status)||error?.status>=500||
+    /fetch|network|timeout|connection|failed to load|load failed/i.test(error?.message||'');
+}
+function forgetOfflineAuthorization(){
+  try{localStorage.removeItem(OFFLINE_AUTH_KEY)}catch(_){}
+}
+function scheduleReconnect(){
+  clearTimeout(reconnectTimer);
+  if(navigator.onLine&&tripUser&&!cloudReady)
+    reconnectTimer=setTimeout(reconnectTrip,10000);
+}
+function markDisconnected(){
+  cloudReady=false;
+  clearTimeout(retryTimer);retryTimer=null;
+  updateSyncStatus();
+  scheduleReconnect();
+}
+function openOffline(){
+  const record=canOpenOffline();
+  if(!record)return false;
+  tripUser=record.uid;lastSyncAt=record.syncedAt||null;
+  cloudBase=normalizeDB(record.base);db=normalizeDB(record.state);
+  cloudReady=false;
+  showApp();renderCurrentView();route();updateSyncStatus();
+  scheduleReconnect();
+  return true;
+}
+async function reconnectTrip(){
+  if(!tripUser||cloudReady||reconnectBusy||!navigator.onLine||!sb)return;
+  reconnectBusy=true;
+  try{
+    const {data,error}=await sb.auth.getSession();
+    if(error)throw error;
+    if(data?.session?.user?.id!==tripUser){
+      forgetOfflineAuthorization();
+      showLogin('請重新輸入旅行密碼；本機未同步資料已保留。');
+      return;
+    }
+    const row=await readCloudRow();
+    if(!row.state)throw Error('Shared trip is empty; local changes retained');
+    cloudReady=true;
+    startRealtime();
+    if(hasLocalChanges())pushCloud();else queueRemoteRefresh();
+    updateSyncStatus();
+  }catch(error){
+    if(!networkFailure(error)&&[401,403].includes(error?.status)){
+      forgetOfflineAuthorization();
+      showLogin('請重新登入；本機資料已保留。');
+    }else console.warn('Reconnect deferred:',error);
+  }finally{
+    reconnectBusy=false;
+    if(!cloudReady&&!document.getElementById('appRoot').hidden)scheduleReconnect();
+  }
+}
 
 function showToast(message){
   const el=document.getElementById('syncToast');
@@ -428,10 +514,16 @@ function showToast(message){
 
 function cacheLocal(){
   try{
+    // A single record keeps the base and unsent changes together across reloads.
+    if(tripUser&&cloudBase)localStorage.setItem(OFFLINE_KEY,JSON.stringify({
+      trip:TRIP_ID,uid:tripUser,base:cloudBase,state:db,syncedAt:lastSyncAt
+    }));
     localStorage.setItem(KEY,JSON.stringify(db));
     if(cloudBase&&hasLocalChanges())localStorage.setItem(PENDING_KEY,JSON.stringify({base:cloudBase,state:db}));
     else localStorage.removeItem(PENDING_KEY);
-  }catch(e){console.warn('Local cache unavailable.',e)}
+    storageFailed=false;
+  }catch(e){storageFailed=true;console.warn('Local cache unavailable.',e);showToast('⚠️ 本機儲存失敗，請立即備份')}
+  updateSyncStatus();
 }
 
 function renderCurrentView(){
@@ -555,6 +647,7 @@ function pushCloud(){
           // Keep the displayed baseline, rather than inserting remote rows into
           // arrays whose input handlers still use the displayed row indices.
           cloudBase=local;
+          lastSyncAt=new Date().toISOString();
           cacheLocal();
           saved=true;
           break;
@@ -566,11 +659,14 @@ function pushCloud(){
     }catch(error){
       console.error('Supabase save failed:',error);
       showToast('⚠️ 尚未同步，請確認網路');
-      clearTimeout(retryTimer);
-      retryTimer=setTimeout(()=>{retryTimer=null;pushCloud()},5000);
+      if(networkFailure(error))markDisconnected();
+      else{
+        clearTimeout(retryTimer);
+        retryTimer=setTimeout(()=>{retryTimer=null;pushCloud()},5000);
+      }
     }finally{
       syncBusy=false;
-      if(hasLocalChanges()&&!retryTimer){
+      if(cloudReady&&hasLocalChanges()&&!retryTimer){
         clearTimeout(saveTimer);
         saveTimer=setTimeout(pushCloud,650);
       }
@@ -580,12 +676,12 @@ function pushCloud(){
 function saveDB(){
   withRecordIds(db,true);
   cacheLocal();
-  if(!cloudReady)return false;
+  if(!cloudReady){scheduleReconnect();return false}
   clearTimeout(saveTimer);
   saveTimer=setTimeout(pushCloud,650);
   return true;
 }
-async function loadTripState(){
+async function loadTripState(uid){
   let row=await readCloudRow();
   if(!row.state){
     const draft=normalizeDB(readLocalDraft());
@@ -596,11 +692,15 @@ async function loadTripState(){
   cloudBase=clone(db);
   // Recover this device's unsent edits after a failed connection/reload.
   try{
-    const pending=JSON.parse(localStorage.getItem(PENDING_KEY)||'null');
+    const record=readOfflineRecord();
+    const pending=record?.uid===uid?record:!record?JSON.parse(localStorage.getItem(PENDING_KEY)||'null'):null;
     if(pending?.base&&pending?.state)
       db=mergeChanges(normalizeDB(pending.base),normalizeDB(pending.state),db);
   }catch(error){console.warn('Pending draft unavailable',error)}
+  tripUser=uid;
+  lastSyncAt=new Date().toISOString();
   cacheLocal();
+  if(!storageFailed)try{localStorage.setItem(OFFLINE_AUTH_KEY,uid)}catch(_){}
   if(hasLocalChanges())saveTimer=setTimeout(pushCloud,650);
 }
 async function refreshWhenIdle(){
@@ -615,12 +715,13 @@ async function refreshWhenIdle(){
     }
     const next=normalizeDB(row.state);
     cloudBase=clone(next);
-    if(sameState(next,db))return; // Own echo: no toast, no form redraw.
+    lastSyncAt=new Date().toISOString();
+    if(sameState(next,db)){cacheLocal();return} // Own echo: no toast, no form redraw.
     db=next;
     cacheLocal();
     renderCurrentView();
     showToast('☁️ 已同步另一台裝置的更新');
-  }catch(error){refreshPending=true;console.warn('Refresh deferred:',error)}
+  }catch(error){refreshPending=true;if(networkFailure(error))markDisconnected();console.warn('Refresh deferred:',error)}
   finally{refreshBusy=false}
 }
 function startRealtime(){
@@ -636,16 +737,18 @@ function startRealtime(){
 ['focusout','click','submit','change'].forEach(type=>document.addEventListener(type,()=>{
   if(refreshPending){clearTimeout(refreshTimer);refreshTimer=setTimeout(refreshWhenIdle,500)}
 }));
+window.addEventListener('offline',()=>{if(tripUser)markDisconnected()});
 window.addEventListener('online',()=>{
-  clearTimeout(retryTimer);retryTimer=null;
-  if(hasLocalChanges())pushCloud();
-  queueRemoteRefresh();
+  if(!document.getElementById('appRoot').hidden){
+    if(!cloudReady)reconnectTrip();
+    else{if(hasLocalChanges())pushCloud();queueRemoteRefresh()}
+  }
+  fxRefresh();
 });
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden){
-    clearTimeout(retryTimer);retryTimer=null;
-    if(hasLocalChanges())pushCloud();
-    queueRemoteRefresh();
+  if(!document.hidden&&!document.getElementById('appRoot').hidden){
+    if(!cloudReady)reconnectTrip();
+    else{if(hasLocalChanges())pushCloud();queueRemoteRefresh()}
   }
 });
 
@@ -660,17 +763,19 @@ function showApp(){
   document.getElementById('appRoot').hidden=false;
 }
 
-async function enterTrip(){
+async function enterTrip(uid){
   cloudReady=false;
   try{
-    await loadTripState();
+    await loadTripState(uid);
     cloudReady=true;
     startRealtime();
     showApp();
     renderCurrentView();
     route();
+    updateSyncStatus();
   }catch(error){
     console.error('Unable to load trip:',error);
+    if(networkFailure(error)&&canOpenOffline()?.uid===uid&&openOffline())return;
     showLogin('目前無法讀取共用資料，請確認網路後再試。');
   }
 }
@@ -692,12 +797,18 @@ function authErrorMessage(error){
   return `登入失敗${detail?`（${detail}）`:''}：${message||'未知錯誤，請重新整理後再試。'}`;
 }
 async function initAuth(){
+  if((!navigator.onLine||!sb)&&openOffline())return;
+  if(!sb){showLogin('登入元件未載入，請連線後重新整理。');return}
   try{
     const {data,error}=await sb.auth.getSession();
     if(error)throw error;
-    if(data?.session){await enterTrip();return}
+    if(data?.session){await enterTrip(data.session.user.id);return}
+    forgetOfflineAuthorization();
     showLogin();
-  }catch(error){showLogin(authErrorMessage(error))}
+  }catch(error){
+    if(networkFailure(error)&&openOffline())return;
+    showLogin(authErrorMessage(error));
+  }
 }
 
 document.getElementById('loginForm').addEventListener('submit',async e=>{
@@ -709,11 +820,12 @@ document.getElementById('loginForm').addEventListener('submit',async e=>{
   if(!input.value){msg.textContent='請輸入旅行密碼。';input.focus();return}
   btn.disabled=true;msg.textContent='登入中…';
   try{
-    const {error}=await sb.auth.signInWithPassword({email:TRIP_EMAIL,password:input.value});
+    if(!sb)throw Error('Network: login component unavailable');
+    const {data,error}=await sb.auth.signInWithPassword({email:TRIP_EMAIL,password:input.value});
     if(error)throw error;
     input.value='';
     msg.textContent='';
-    await enterTrip();
+    await enterTrip(data.user.id);
   }catch(error){
     msg.textContent=authErrorMessage(error);
   }finally{btn.disabled=false}
@@ -871,7 +983,7 @@ function renderTimeline(){const box=document.getElementById('timeline'),items=db
 function moveItem(i,delta){const arr=db.schedule[currentDay].items,j=i+delta;if(j<0||j>=arr.length)return;[arr[i],arr[j]]=[arr[j],arr[i]];saveDB();renderTimeline()}
 function openItem(index=null){const form=document.getElementById('itemForm'),editing=index!==null,x=editing?db.schedule[currentDay].items[index]:{time:'',title:'',description:'',url:'',transport:'',transportMinutes:''};form.elements.index.value=editing?index:'';for(const k of ['time','title','description','url','transport','transportMinutes'])form.elements[k].value=x[k]||'';document.getElementById('itemSheetTitle').textContent=editing?'編輯行程':'新增行程';document.getElementById('deleteItem').hidden=!editing;openSheet(itemSheet)}
 document.getElementById('addItinerary').onclick=()=>openItem();
-document.getElementById('itemForm').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target),obj={time:f.get('time'),title:f.get('title').trim(),description:f.get('description').trim(),url:f.get('url').trim(),transport:f.get('transport').trim(),transportMinutes:f.get('transportMinutes').trim()},idx=f.get('index');if(idx==='')db.schedule[currentDay].items.push(obj);else db.schedule[currentDay].items[+idx]=obj;saveDB();closeSheet(itemSheet);renderDay()};
+document.getElementById('itemForm').onsubmit=e=>{e.preventDefault();const f=new FormData(e.target),obj={time:f.get('time'),title:f.get('title').trim(),description:f.get('description').trim(),url:f.get('url').trim(),transport:f.get('transport').trim(),transportMinutes:f.get('transportMinutes').trim()},idx=f.get('index');if(idx==='')db.schedule[currentDay].items.push(obj);else db.schedule[currentDay].items[+idx]={...obj,_id:db.schedule[currentDay].items[+idx]._id};saveDB();closeSheet(itemSheet);renderDay()};
 document.getElementById('deleteItem').onclick=()=>{const idx=document.getElementById('itemForm').elements.index.value;if(idx!=='')requestDelete('確定刪除這個行程？',()=>{db.schedule[currentDay].items.splice(+idx,1);saveDB();closeSheet(itemSheet);renderDay()})};
 document.getElementById('editToggle').onclick=()=>{editMode=!editMode;renderDay()};
 document.getElementById('editDayMeta').onclick=()=>{const day=db.schedule[currentDay],f=document.getElementById('metaForm');f.elements.title.value=day.title||'';f.elements.subtitle.value=day.subtitle||'';openSheet(metaSheet)};
@@ -914,7 +1026,7 @@ document.getElementById('routeForm').onsubmit=e=>{
   for(const k of ['title','line','duration','fare','note','url'])r[k]=(f.get(k)||'').trim();
   const idx=f.get('index');
   if(!Array.isArray(db.schedule[currentDay].routes))db.schedule[currentDay].routes=[];
-  if(idx==='')db.schedule[currentDay].routes.push(r);else db.schedule[currentDay].routes[+idx]=r;
+  if(idx==='')db.schedule[currentDay].routes.push(r);else db.schedule[currentDay].routes[+idx]={...r,_id:db.schedule[currentDay].routes[+idx]._id};
   saveDB();closeSheet(routeSheet);renderRoute();
 };
 document.getElementById('deleteRoute').onclick=()=>{
@@ -1092,6 +1204,19 @@ setInterval(()=>{if(!document.hidden)fxRefresh()},60*60*1000);
 fxReadCache();
 fxRefresh();
 
+document.getElementById('tripBackup').addEventListener('click',()=>{
+  const payload={trip:TRIP_ID,exportedAt:new Date().toISOString(),lastSyncAt,pending:hasLocalChanges(),state:db};
+  const url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}));
+  const a=document.createElement('a');
+  a.href=url;a.download='isa-do-tokyo-backup-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+});
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('./sw.js').then(async()=>{
+    await navigator.serviceWorker.ready;
+    shellReady=true;updateSyncStatus();
+  }).catch(error=>console.warn('Offline shell installation failed:',error));
+}
 initAuth();
 </script>
 </body>
